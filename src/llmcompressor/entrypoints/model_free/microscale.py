@@ -21,9 +21,10 @@ __all__ = [
 # This prevents double reads: each fused set is fetched exactly once, by the
 # shard that owns the primary (e.g. q_proj fetches k_proj + v_proj).
 #
-# Patterns use a named group (?P<prefix>...) so partner names can be
-# constructed by substituting the matched prefix via:
-#   partner.format(prefix=match.group("prefix"))
+# Patterns use named groups so partner names can be constructed by substituting
+# the matched prefix. Some architectures, including Gemma4, expose attention
+# layers without every conventional fused partner; dependency resolution below
+# only returns partners that are present in the model index.
 DEFAULT_FUSED_MAPPINGS: dict[str, list[str]] = {
     # Attention q/k/v fusion: q_proj is primary
     r"^(?P<prefix>.+?)\.(?P<attn>attn|attention|self_attn|self_attention)"
@@ -38,6 +39,10 @@ DEFAULT_FUSED_MAPPINGS: dict[str, list[str]] = {
     # MLP gate/up fusion: gate_proj is primary
     r"^(?P<prefix>.+?)\.(?P<mlp>mlp|feed_forward)\.gate_proj\.weight$": [
         r"{prefix}.{mlp}.up_proj.weight",
+    ],
+    # Gemma4 split experts: gate_proj and up_proj are the MoE w1/w3 pair.
+    r"^(?P<prefix>.+?\.experts\.\d+)\.gate_proj\.weight$": [
+        r"{prefix}.up_proj.weight",
     ],
     # MoE w1/w3 fusion: w1 is primary
     r"^(?P<prefix>.+?)\.w1\.weight$": [
@@ -56,7 +61,14 @@ _DEFAULT_FUSED_MAPPINGS_LIST = [
         r"re:.*(attn|attention)\.wq_a\.weight$",
         r"re:.*(attn|attention)\.wkv_a_with_mqa\.weight$",
     ],
-    [r"re:.*mlp\.gate_proj\.weight$", r"re:.*mlp\.up_proj\.weight$"],
+    [
+        r"re:.*(mlp|feed_forward)\.gate_proj\.weight$",
+        r"re:.*(mlp|feed_forward)\.up_proj\.weight$",
+    ],
+    [
+        r"re:.*experts\.\d+\.gate_proj\.weight$",
+        r"re:.*experts\.\d+\.up_proj\.weight$",
+    ],
     [r"re:.*w1\.weight$", r"re:.*w3\.weight$"],
 ]
 
@@ -72,7 +84,12 @@ def get_fused_names(
     matched = []
     unmatched = []
     for mapping in _DEFAULT_FUSED_MAPPINGS_LIST:
-        _matched, _unmatched = match_names_set_eager(tensor_names, mapping)
+        try:
+            _matched, _unmatched = match_names_set_eager(tensor_names, mapping)
+        except ValueError:
+            # The group is incomplete for this architecture or shard. Process
+            # those tensors independently instead of failing model-free PTQ.
+            continue
         matched.extend(_matched)
         if _unmatched is not None:
             unmatched.append(_unmatched)
@@ -118,7 +135,8 @@ def build_microscale_inverse_weight_maps(
                 for partner_template in partner_templates:
                     partner_name = partner_template.format(**match.groupdict())
 
-                    deps.add(partner_name)
+                    if partner_name in weight_map:
+                        deps.add(partner_name)
             return deps
 
     converters.append(MicroscaleConverter())
